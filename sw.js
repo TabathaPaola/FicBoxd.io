@@ -1,11 +1,13 @@
-const CACHE_NAME = 'ficboxd-local-v1';
+const CACHE_NAME = 'ficboxd-cloud-v2';
 const ASSETS = [
   './',
   './index.html',
   './style.css',
   './db.js',
   './app.js',
-  './manifest.json'
+  './manifest.json',
+  './icons/icon-192.png',
+  './icons/icon-512.png'
 ];
 
 self.addEventListener('install', (event) => {

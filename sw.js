@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ficboxd-cloud-v2';
+const CACHE_NAME = 'ficboxd-cloud-v3';
 const ASSETS = [
   './',
   './index.html',

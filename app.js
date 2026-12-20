@@ -1,4 +1,9 @@
-import { loadLocalData, saveLocalData } from './db.js';
+import {
+  loadLocalCache,
+  saveLocalCache,
+  syncProfileToCloud,
+  fetchAllCloudProfiles
+} from './db.js';
 
 const defaultProfileTemplate = {
   id: 'default',
@@ -13,74 +18,13 @@ const defaultProfileTemplate = {
   lists: []
 };
 
-// Perfis de exemplo para a aba Comunidade / Explorar
-const sampleCommunityProfiles = [
-  {
-    id: 'sample-1',
-    isSample: true,
-    name: 'Crônicas Noturnas',
-    handle: '@cronicas_noturnas',
-    bio: 'Leitora viciada em fantasia sombria, enemies to lovers e finais de tirar o fôlego.',
-    wattpad: 'https://www.wattpad.com',
-    spotify: 'https://open.spotify.com',
-    avatar: '',
-    banner: '',
-    fics: [
-      {
-        id: 9001,
-        title: 'O Preço da Coroa de Vidro',
-        author: 'cronicas_noturnas',
-        status: 'lida',
-        rating: '5',
-        tags: ['fantasia', 'enemies to lovers', 'slow burn'],
-        review: 'Uma construção de mundo impecável e tensão do início ao último capítulo.',
-        url: 'https://www.wattpad.com',
-        cover: '',
-        comments: [
-          {
-            authorName: 'Saturno Writes',
-            authorHandle: '@saturnowrites',
-            content: 'O capítulo 24 acabou comigo, melhor plot twist!',
-            date: '21/11/2026'
-          }
-        ]
-      }
-    ],
-    lists: []
-  },
-  {
-    id: 'sample-2',
-    isSample: true,
-    name: 'Saturno Writes',
-    handle: '@saturnowrites',
-    bio: 'Histórias urbanas, café às 3 da manhã e romances que aquecem o coração.',
-    wattpad: 'https://www.wattpad.com',
-    spotify: 'https://open.spotify.com',
-    avatar: '',
-    banner: '',
-    fics: [
-      {
-        id: 9002,
-        title: 'Neon & Cafeína às 3 da Manhã',
-        author: 'saturnowrites',
-        status: 'lida',
-        rating: '4.5',
-        tags: ['coffee shop AU', 'found family', 'angst'],
-        review: 'Diálogos super naturais e uma trilha sonora perfeita para ler de madrugada.',
-        url: 'https://www.wattpad.com',
-        cover: '',
-        comments: []
-      }
-    ],
-    lists: []
-  }
-];
-
 let store = {
   activeProfileId: null,
+  ownedProfileIds: [],
   profiles: []
 };
 
+let cloudProfiles = [];
 let viewingProfileId = null;
 let activeCommentTarget = null;
 let currentFilter = 'all';
@@ -88,24 +32,53 @@ let tempCoverBase64 = '';
 let tempAvatarBase64 = '';
 let tempBannerBase64 = '';
 let tempOnboardingAvatarBase64 = '';
+let deferredInstallPrompt = null;
 
+// Service Worker & PWA Install
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   });
 }
 
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  document.getElementById('native-install-box')?.classList.remove('hidden');
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  document.getElementById('native-install-box')?.classList.add('hidden');
+  closeModals();
+  showToast('Ficboxd instalado na tela inicial!');
+});
+
+document.getElementById('btn-install-app')?.addEventListener('click', () => {
+  openModal('modal-install');
+});
+
+document.getElementById('btn-trigger-native-install')?.addEventListener('click', async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  const { outcome } = await deferredInstallPrompt.userChoice;
+  if (outcome === 'accepted') deferredInstallPrompt = null;
+});
+
 function getActiveProfile() {
   return store.profiles.find((p) => p.id === store.activeProfileId) || store.profiles[0] || null;
 }
 
+function getAllKnownProfiles() {
+  const map = new Map();
+  cloudProfiles.forEach((p) => map.set(p.id, p));
+  store.profiles.forEach((p) => map.set(p.id, p));
+  return Array.from(map.values());
+}
+
 function getViewedProfile() {
   if (viewingProfileId) {
-    return (
-      store.profiles.find((p) => p.id === viewingProfileId) ||
-      sampleCommunityProfiles.find((p) => p.id === viewingProfileId) ||
-      getActiveProfile()
-    );
+    return getAllKnownProfiles().find((p) => p.id === viewingProfileId) || getActiveProfile();
   }
   return getActiveProfile();
 }
@@ -116,14 +89,15 @@ function isVisitorMode() {
   return Boolean(active && viewed && active.id !== viewed.id);
 }
 
-function showToast(msg = 'Salvo no dispositivo!') {
+function showToast(msg = 'Salvo na nuvem!') {
   const toast = document.getElementById('toast');
   document.getElementById('toast-msg').textContent = msg;
   toast.classList.remove('hidden');
   setTimeout(() => toast.classList.add('hidden'), 2400);
 }
 
-function compressImage(file, maxWidth = 600, quality = 0.85) {
+// Compressão ajustada para respeitar o limite de 1MB por documento no Firestore
+function compressImage(file, maxWidth = 240, quality = 0.72) {
   return new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -137,34 +111,107 @@ function compressImage(file, maxWidth = 600, quality = 0.85) {
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         resolve(canvas.toDataURL('image/jpeg', quality));
       };
+      img.onerror = () => resolve('');
       img.src = e.target.result;
     };
+    reader.onerror = () => resolve('');
     reader.readAsDataURL(file);
   });
 }
 
+// Sistema de proxies em cascata para contornar bloqueios de CORS
+async function fetchTextWithFallback(targetUrl) {
+  const proxies = [
+    (u) => `https://corsproxy.io/?url=${encodeURIComponent(u)}`,
+    (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
+    (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`
+  ];
+
+  for (const buildProxy of proxies) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      const res = await fetch(buildProxy(targetUrl), { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const text = await res.text();
+        if (text && text.length > 50) return text;
+      }
+    } catch {
+      // Tenta o próximo proxy
+    }
+  }
+  throw new Error('Não foi possível acessar a URL.');
+}
+
 async function fetchImageAsBase64(imageUrl) {
-  try {
-    const proxyImg = `https://api.allorigins.win/raw?url=${encodeURIComponent(imageUrl)}`;
-    const res = await fetch(proxyImg);
-    const blob = await res.blob();
-    return await compressImage(blob, 500, 0.85);
-  } catch {
-    return imageUrl;
+  if (!imageUrl) return '';
+  const cleanUrl = imageUrl.startsWith('//') ? `https:${imageUrl}` : imageUrl;
+  const proxies = [
+    (u) => `https://corsproxy.io/?url=${encodeURIComponent(u)}`,
+    (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
+    (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`
+  ];
+
+  for (const buildProxy of proxies) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      const res = await fetch(buildProxy(cleanUrl), { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const blob = await res.blob();
+        if (blob.size > 200) {
+          const base64 = await compressImage(blob, 240, 0.72);
+          if (base64) return base64;
+        }
+      }
+    } catch {
+      // Tenta o próximo proxy
+    }
+  }
+  return cleanUrl;
+}
+
+async function persist(profileToSync = null) {
+  const target = profileToSync || getActiveProfile();
+  await saveLocalCache(store);
+
+  if (target) {
+    const synced = await syncProfileToCloud(target);
+    const idx = cloudProfiles.findIndex((p) => p.id === target.id);
+    if (idx !== -1) cloudProfiles[idx] = target;
+    else cloudProfiles.unshift(target);
+
+    showToast(synced ? 'Salvo e publicado online!' : 'Salvo offline (sem conexão).');
   }
 }
 
-async function persist() {
-  await saveLocalData(store);
-  showToast('Salvo no dispositivo!');
+async function refreshCloudDirectory() {
+  const remote = await fetchAllCloudProfiles();
+  if (remote.length) {
+    cloudProfiles = remote;
+    store.profiles = store.profiles.map((localProf) => {
+      const remoteMatch = remote.find((r) => r.id === localProf.id);
+      return remoteMatch || localProf;
+    });
+    await saveLocalCache(store);
+    renderCommunity();
+  }
 }
 
 function switchTab(tabName) {
   document.querySelectorAll('.tab-section').forEach((sec) => sec.classList.add('hidden'));
   document.getElementById(`tab-${tabName}`)?.classList.remove('hidden');
   document.querySelectorAll('.nav-btn').forEach((btn) => {
-    btn.classList.toggle('text-white', btn.dataset.tab === tabName);
+    const active = btn.dataset.tab === tabName;
+    btn.classList.toggle('text-white', active);
+    btn.classList.toggle('text-emerald-400', active);
   });
+  if (tabName === 'comunidade') {
+    refreshCloudDirectory();
+  }
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 function openModal(id) {
@@ -179,7 +226,6 @@ function closeModals() {
   });
 }
 
-// Navegação e Modais
 document.querySelectorAll('.nav-btn').forEach((btn) => {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
@@ -194,7 +240,64 @@ document.querySelectorAll('[data-close-modal]').forEach((btn) => {
 
 document.getElementById('btn-open-backup').addEventListener('click', () => openModal('modal-backup'));
 
-// Criação de Perfil Local
+// Criação e Vinculação de Perfil entre Dispositivos
+function injectCrossDeviceLinkUI() {
+  const onboardingForm = document.getElementById('form-onboarding');
+  if (onboardingForm && !document.getElementById('btn-link-existing-onboarding')) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'pt-3 border-t border-zinc-800 text-center';
+    wrapper.innerHTML = `
+      <button type="button" id="btn-link-existing-onboarding" class="text-xs text-emerald-400 hover:underline">
+        Já tenho um perfil criado em outro aparelho → Vincular pelo @usuário
+      </button>
+    `;
+    onboardingForm.appendChild(wrapper);
+    document.getElementById('btn-link-existing-onboarding').addEventListener('click', linkExistingProfileByHandle);
+  }
+
+  const createBtn = document.getElementById('btn-create-new-profile');
+  if (createBtn && !document.getElementById('btn-link-existing-profile')) {
+    const linkBtn = document.createElement('button');
+    linkBtn.id = 'btn-link-existing-profile';
+    linkBtn.type = 'button';
+    linkBtn.className = 'text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 px-3 py-2 rounded-lg transition';
+    linkBtn.textContent = '🔗 Vincular @Perfil';
+    linkBtn.addEventListener('click', linkExistingProfileByHandle);
+    createBtn.parentElement.insertBefore(linkBtn, createBtn);
+  }
+}
+
+async function linkExistingProfileByHandle() {
+  const input = prompt('Digite o @usuário do perfil que você já criou em outro aparelho (ex: @giovanna.reads):');
+  if (!input) return;
+
+  const clean = `@${input.trim().replace(/^@/, '').toLowerCase()}`;
+  await refreshCloudDirectory();
+
+  const found = getAllKnownProfiles().find((p) => (p.handle || '').toLowerCase() === clean);
+  if (!found) {
+    alert(`Nenhum perfil encontrado na nuvem com o usuário ${clean}. Verifique se você já salvou o perfil no outro aparelho.`);
+    return;
+  }
+
+  if (!store.profiles.some((p) => p.id === found.id)) {
+    store.profiles.push(found);
+  }
+  if (!Array.isArray(store.ownedProfileIds)) store.ownedProfileIds = [];
+  if (!store.ownedProfileIds.includes(found.id)) {
+    store.ownedProfileIds.push(found.id);
+  }
+
+  store.activeProfileId = found.id;
+  viewingProfileId = null;
+
+  await saveLocalCache(store);
+  updateVisitorBanner();
+  renderAll();
+  document.getElementById('modal-onboarding').classList.add('hidden');
+  showToast(`Perfil ${found.handle} vinculado com sucesso!`);
+}
+
 function openProfileCreationModal(allowClose = false) {
   tempOnboardingAvatarBase64 = '';
   document.getElementById('form-onboarding').reset();
@@ -215,7 +318,7 @@ document.getElementById('btn-create-new-profile').addEventListener('click', () =
 
 document.getElementById('onboarding-avatar-input').addEventListener('change', async (e) => {
   if (!e.target.files[0]) return;
-  tempOnboardingAvatarBase64 = await compressImage(e.target.files[0], 300, 0.85);
+  tempOnboardingAvatarBase64 = await compressImage(e.target.files[0], 180, 0.75);
   document.getElementById('onboarding-avatar-preview').src = tempOnboardingAvatarBase64;
   document.getElementById('onboarding-avatar-initial').classList.add('hidden');
 });
@@ -234,15 +337,16 @@ document.getElementById('form-onboarding').addEventListener('submit', async (e) 
     return;
   }
 
-  const exists = store.profiles.some((p) => p.handle.toLowerCase() === `@${cleanHandle}`);
+  await refreshCloudDirectory();
+  const exists = getAllKnownProfiles().some((p) => p.handle.toLowerCase() === `@${cleanHandle}`);
   if (exists) {
-    errEl.textContent = `Você já criou um perfil com @${cleanHandle}. Escolha outro.`;
+    errEl.textContent = `O usuário @${cleanHandle} já está em uso. Escolha outro ou use a opção de vincular perfil abaixo.`;
     errEl.classList.remove('hidden');
     return;
   }
 
   const newProfile = {
-    id: `profile-${Date.now()}`,
+    id: `profile-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name,
     handle: `@${cleanHandle}`,
     bio: document.getElementById('onboarding-bio').value.trim() || defaultProfileTemplate.bio,
@@ -255,17 +359,18 @@ document.getElementById('form-onboarding').addEventListener('submit', async (e) 
   };
 
   store.profiles.push(newProfile);
+  if (!Array.isArray(store.ownedProfileIds)) store.ownedProfileIds = [];
+  store.ownedProfileIds.push(newProfile.id);
   store.activeProfileId = newProfile.id;
   viewingProfileId = null;
 
-  await persist();
+  await persist(newProfile);
   updateVisitorBanner();
   renderAll();
   document.getElementById('modal-onboarding').classList.add('hidden');
   showToast(`Bem-vindo(a), ${name}!`);
 });
 
-// Alternar entre modo visitante e perfil próprio
 function visitProfile(profileId) {
   viewingProfileId = profileId;
   updateVisitorBanner();
@@ -285,7 +390,13 @@ function updateVisitorBanner() {
   const visitor = isVisitorMode();
   const viewed = getViewedProfile();
 
-  const editOnlyIds = ['btn-open-fic', 'btn-open-list', 'btn-edit-profile', 'btn-create-new-profile'];
+  const editOnlyIds = [
+    'btn-open-fic',
+    'btn-open-list',
+    'btn-edit-profile',
+    'btn-create-new-profile',
+    'btn-link-existing-profile'
+  ];
 
   if (visitor && viewed) {
     banner.classList.remove('hidden');
@@ -309,7 +420,6 @@ document.getElementById('btn-open-fic').addEventListener('click', () => {
   openModal('modal-fic');
 });
 
-// Filtros e Busca
 document.querySelectorAll('.filter-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     currentFilter = btn.dataset.filter;
@@ -325,75 +435,120 @@ document.getElementById('sort-select').addEventListener('change', renderFics);
 document.getElementById('public-rating-filter').addEventListener('change', renderCommunity);
 document.getElementById('community-user-search').addEventListener('input', renderCommunity);
 
-// Importar Wattpad
+// Importação Automática (Wattpad, AO3 e Spirit Fanfics)
 document.getElementById('btn-fetch-wattpad').addEventListener('click', async () => {
-  const urlInput = document.getElementById('fic-url').value.trim();
+  const rawUrl = document.getElementById('fic-url').value.trim();
   const statusEl = document.getElementById('wattpad-fetch-status');
   const btn = document.getElementById('btn-fetch-wattpad');
 
-  if (!urlInput || !urlInput.includes('wattpad.com')) {
-    statusEl.textContent = 'Cole um link válido do Wattpad (ex: https://www.wattpad.com/story/...).';
+  if (!rawUrl || !rawUrl.startsWith('http')) {
+    statusEl.textContent = 'Cole um link válido começando com https:// (Wattpad, AO3 ou Spirit).';
     statusEl.className = 'text-[11px] text-red-400 block';
     return;
   }
 
   btn.disabled = true;
   btn.textContent = 'Buscando...';
-  statusEl.textContent = 'Lendo metadados da história...';
+  statusEl.textContent = 'Conectando ao site para extrair título, autor, tags e capa...';
   statusEl.className = 'text-[11px] text-zinc-400 block';
 
   try {
-    const storyMatch = urlInput.match(/\/story\/(\d+)/);
     let title = '';
     let author = '';
     let coverUrl = '';
     let tags = [];
 
-    if (storyMatch) {
-      const storyId = storyMatch[1];
-      const apiUrl = `https://www.wattpad.com/api/v3/stories/${storyId}?fields=title,user(name,username),cover,tags`;
-      const res = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(apiUrl)}`);
-      const data = await res.json();
-      const story = JSON.parse(data.contents);
+    // 1. Tenta API direta do Wattpad se houver /story/ID na URL
+    const storyMatch = rawUrl.match(/\/story\/(\d+)/);
+    if (storyMatch && rawUrl.includes('wattpad.com')) {
+      try {
+        const storyId = storyMatch[1];
+        const apiUrl = `https://www.wattpad.com/api/v3/stories/${storyId}?fields=title,user(name,username),cover,tags`;
+        const jsonText = await fetchTextWithFallback(apiUrl);
+        const story = JSON.parse(jsonText);
 
-      if (story && story.title) {
-        title = story.title;
-        author = story.user?.name || story.user?.username || '';
-        coverUrl = story.cover || '';
-        tags = Array.isArray(story.tags) ? story.tags.slice(0, 5) : [];
+        if (story && story.title) {
+          title = story.title;
+          author = story.user?.name || story.user?.username || '';
+          coverUrl = story.cover || '';
+          tags = Array.isArray(story.tags) ? story.tags.slice(0, 6) : [];
+        }
+      } catch {
+        // Segue para leitura da página HTML abaixo
       }
     }
 
+    // 2. Fallback universal via HTML (funciona para links de capítulo do Wattpad, AO3, Spirit e outros)
     if (!title) {
-      const res = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(urlInput)}`);
-      const data = await res.json();
-      const doc = new DOMParser().parseFromString(data.contents, 'text/html');
+      const html = await fetchTextWithFallback(rawUrl);
+      const doc = new DOMParser().parseFromString(html, 'text/html');
 
-      const ogTitle = doc.querySelector('meta[property="og:title"]')?.content || '';
-      coverUrl = doc.querySelector('meta[property="og:image"]')?.content || '';
-      const parts = ogTitle.split(' - ');
-      title = parts[0]?.trim() || ogTitle;
-      author = parts[1]?.trim() || '';
+      const ogTitle =
+        doc.querySelector('meta[property="og:title"]')?.content ||
+        doc.querySelector('meta[name="twitter:title"]')?.content ||
+        doc.querySelector('title')?.textContent ||
+        '';
+
+      coverUrl =
+        doc.querySelector('meta[property="og:image"]')?.content ||
+        doc.querySelector('meta[name="twitter:image"]')?.content ||
+        '';
+
+      // Extração específica para AO3
+      if (rawUrl.includes('archiveofourown.org')) {
+        title = doc.querySelector('h2.title')?.textContent?.trim() || ogTitle.split(' - ')[0]?.trim();
+        author = doc.querySelector('a[rel="author"]')?.textContent?.trim() || '';
+        tags = Array.from(doc.querySelectorAll('dd.freeform.tags a.tag'))
+          .slice(0, 6)
+          .map((el) => el.textContent.trim());
+      } else {
+        // Wattpad / Spirit / Geral
+        const cleanOg = ogTitle
+          .replace(/\s*\|\s*Wattpad.*$/i, '')
+          .replace(/\s*-\s*Wattpad.*$/i, '')
+          .replace(/\s*-\s*Spirit Fanfics.*$/i, '');
+
+        const parts = cleanOg.split(' - ');
+        if (parts.length >= 3 && rawUrl.includes('wattpad.com')) {
+          // Link de capítulo no Wattpad costuma vir como "Nome do Capítulo - Título da Fic - Autor"
+          title = parts[1].trim();
+          author = parts[2].trim();
+        } else {
+          title = parts[0]?.trim() || cleanOg.trim();
+          author = parts[1]?.trim() || '';
+        }
+
+        const metaKeywords = doc.querySelector('meta[name="keywords"]')?.content;
+        if (metaKeywords && !tags.length) {
+          tags = metaKeywords
+            .split(',')
+            .map((t) => t.trim())
+            .filter((t) => t && t.length < 28)
+            .slice(0, 6);
+        }
+      }
     }
 
-    if (!title) throw new Error('História privada ou não encontrada.');
+    if (!title) throw new Error('História privada ou protegida contra leitura externa.');
 
     document.getElementById('fic-title').value = title;
     if (author) document.getElementById('fic-author').value = author;
     if (tags.length) document.getElementById('fic-tags').value = tags.join(', ');
 
     if (coverUrl) {
-      statusEl.textContent = 'Baixando e otimizando capa...';
+      statusEl.textContent = 'Capa encontrada! Baixando e otimizando imagem...';
       tempCoverBase64 = await fetchImageAsBase64(coverUrl);
-      const preview = document.getElementById('fic-cover-preview');
-      preview.src = tempCoverBase64;
-      document.getElementById('fic-cover-placeholder').classList.add('hidden');
+      if (tempCoverBase64) {
+        const preview = document.getElementById('fic-cover-preview');
+        preview.src = tempCoverBase64;
+        document.getElementById('fic-cover-placeholder').classList.add('hidden');
+      }
     }
 
-    statusEl.textContent = '✓ Dados importados! Revise e clique em Salvar Fanfic.';
+    statusEl.textContent = '✓ Dados e capa importados! Informe o capítulo e clique em Salvar Fanfic.';
     statusEl.className = 'text-[11px] text-emerald-400 block';
   } catch {
-    statusEl.textContent = 'Não foi possível importar automaticamente. Preencha manualmente.';
+    statusEl.textContent = 'O site bloqueou a leitura automática neste link. Preencha os campos manualmente.';
     statusEl.className = 'text-[11px] text-amber-400 block';
   } finally {
     btn.disabled = false;
@@ -405,7 +560,7 @@ document.getElementById('btn-fetch-wattpad').addEventListener('click', async () 
 document.getElementById('fic-cover-input').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  tempCoverBase64 = await compressImage(file, 500, 0.85);
+  tempCoverBase64 = await compressImage(file, 240, 0.72);
   const preview = document.getElementById('fic-cover-preview');
   preview.src = tempCoverBase64;
   document.getElementById('fic-cover-placeholder').classList.add('hidden');
@@ -421,6 +576,8 @@ document.getElementById('form-fic').addEventListener('submit', async (e) => {
   const editId = Number(fd.get('id'));
   const tags = (fd.get('tags') || '').split(',').map((t) => t.trim()).filter(Boolean);
   const url = (fd.get('url') || '').trim();
+  const rawChapter = fd.get('chapter');
+  const chapter = rawChapter !== null && rawChapter !== '' ? Number(rawChapter) : '';
 
   if (editId) {
     const idx = profile.fics.findIndex((f) => f.id === editId);
@@ -432,6 +589,7 @@ document.getElementById('form-fic').addEventListener('submit', async (e) => {
         author: fd.get('author'),
         status: fd.get('status'),
         rating: fd.get('rating'),
+        chapter,
         tags,
         review: fd.get('review'),
         cover: tempCoverBase64 || profile.fics[idx].cover
@@ -445,6 +603,7 @@ document.getElementById('form-fic').addEventListener('submit', async (e) => {
       author: fd.get('author'),
       status: fd.get('status'),
       rating: fd.get('rating'),
+      chapter,
       tags,
       review: fd.get('review'),
       cover: tempCoverBase64,
@@ -452,7 +611,7 @@ document.getElementById('form-fic').addEventListener('submit', async (e) => {
     });
   }
 
-  await persist();
+  await persist(profile);
   renderAll();
   closeModals();
 });
@@ -470,6 +629,8 @@ function openEditFic(id) {
   document.getElementById('fic-author').value = fic.author;
   document.getElementById('fic-status').value = fic.status;
   document.getElementById('fic-rating').value = fic.rating || '';
+  const chInput = document.getElementById('fic-chapter');
+  if (chInput) chInput.value = fic.chapter ?? '';
   document.getElementById('fic-tags').value = (fic.tags || []).join(', ');
   document.getElementById('fic-review').value = fic.review || '';
 
@@ -487,6 +648,21 @@ function openEditFic(id) {
   openModal('modal-fic');
 }
 
+async function incrementChapter(id) {
+  const profile = getActiveProfile();
+  const fic = profile?.fics.find((f) => f.id === id);
+  if (!fic) return;
+
+  const current = Number(fic.chapter) || 0;
+  fic.chapter = current + 1;
+  if (fic.status === 'quero-ler') {
+    fic.status = 'lendo';
+  }
+  await persist(profile);
+  renderAll();
+  showToast(`Avançou para o Cap. ${fic.chapter}!`);
+}
+
 async function deleteFic(id) {
   const profile = getActiveProfile();
   if (!profile || !confirm('Remover esta fanfic da sua estante?')) return;
@@ -495,7 +671,7 @@ async function deleteFic(id) {
   profile.lists.forEach((l) => {
     l.ficIds = l.ficIds.filter((fid) => fid !== id);
   });
-  await persist();
+  await persist(profile);
   renderAll();
 }
 
@@ -532,7 +708,7 @@ document.getElementById('form-lista').addEventListener('submit', async (e) => {
     description: fd.get('description'),
     ficIds: fd.getAll('ficIds').map(Number)
   });
-  await persist();
+  await persist(profile);
   renderLists();
   e.target.reset();
   closeModals();
@@ -543,7 +719,7 @@ async function deleteList(id) {
   if (!profile || !confirm('Excluir esta lista?')) return;
 
   profile.lists = profile.lists.filter((l) => l.id !== id);
-  await persist();
+  await persist(profile);
   renderLists();
 }
 
@@ -563,11 +739,11 @@ document.getElementById('btn-edit-profile').addEventListener('click', () => {
 });
 
 document.getElementById('profile-avatar-input').addEventListener('change', async (e) => {
-  if (e.target.files[0]) tempAvatarBase64 = await compressImage(e.target.files[0], 300, 0.85);
+  if (e.target.files[0]) tempAvatarBase64 = await compressImage(e.target.files[0], 180, 0.75);
 });
 
 document.getElementById('profile-banner-input').addEventListener('change', async (e) => {
-  if (e.target.files[0]) tempBannerBase64 = await compressImage(e.target.files[0], 1200, 0.8);
+  if (e.target.files[0]) tempBannerBase64 = await compressImage(e.target.files[0], 600, 0.7);
 });
 
 document.getElementById('form-perfil').addEventListener('submit', async (e) => {
@@ -587,18 +763,19 @@ document.getElementById('form-perfil').addEventListener('submit', async (e) => {
   profile.avatar = tempAvatarBase64;
   profile.banner = tempBannerBase64;
 
-  await persist();
+  await persist(profile);
   renderAll();
   closeModals();
 });
 
-// Comentários Locais nas Fanfics
+// Comentários Compartilhados na Nuvem
 function openCommentsModal(ownerProfile, fic) {
   activeCommentTarget = { profileId: ownerProfile.id, ficId: fic.id };
   const activeUser = getActiveProfile();
 
   document.getElementById('comment-fic-title').textContent = fic.title;
-  document.getElementById('comment-fic-author').textContent = `por ${fic.author} • Estante de ${ownerProfile.handle}`;
+  const capInfo = fic.chapter ? ` • Cap. ${fic.chapter}` : '';
+  document.getElementById('comment-fic-author').textContent = `por ${fic.author}${capInfo} • Estante de ${ownerProfile.handle}`;
   document.getElementById('comment-fic-rating').textContent = fic.rating ? `★ ${fic.rating}/5` : '';
 
   const coverEl = document.getElementById('comment-fic-cover');
@@ -645,10 +822,7 @@ document.getElementById('form-add-comment').addEventListener('submit', async (e)
   e.preventDefault();
   if (!activeCommentTarget) return;
 
-  const owner =
-    store.profiles.find((p) => p.id === activeCommentTarget.profileId) ||
-    sampleCommunityProfiles.find((p) => p.id === activeCommentTarget.profileId);
-
+  const owner = getAllKnownProfiles().find((p) => p.id === activeCommentTarget.profileId);
   const fic = owner?.fics.find((f) => f.id === activeCommentTarget.ficId);
   if (!fic) return;
 
@@ -665,14 +839,11 @@ document.getElementById('form-add-comment').addEventListener('submit', async (e)
   document.getElementById('comment-content-input').value = '';
   renderCommentsList(fic.comments);
 
-  if (!owner.isSample) {
-    await persist();
-  } else {
-    showToast('Comentário adicionado!');
-  }
+  await persist(owner);
+  renderCommunity();
 });
 
-// Comunidade (Perfis Locais + Perfis de Destaque)
+// Comunidade Global (Todos os Perfis do Firestore)
 function renderCommunity() {
   const profilesGrid = document.getElementById('public-profiles-grid');
   const reviewsList = document.getElementById('public-reviews-list');
@@ -682,13 +853,14 @@ function renderCommunity() {
     .toLowerCase()
     .replace(/^@/, '');
 
-  const combinedProfiles = [...store.profiles, ...sampleCommunityProfiles];
+  const allProfiles = getAllKnownProfiles();
+  const ownedIds = store.ownedProfileIds || store.profiles.map((p) => p.id);
 
-  const filteredProfiles = combinedProfiles.filter((p) => {
+  const filteredProfiles = allProfiles.filter((p) => {
     if (!userQuery) return true;
     return (
-      p.handle.toLowerCase().includes(userQuery) ||
-      p.name.toLowerCase().includes(userQuery)
+      (p.handle || '').toLowerCase().includes(userQuery) ||
+      (p.name || '').toLowerCase().includes(userQuery)
     );
   });
 
@@ -699,6 +871,7 @@ function renderCommunity() {
     filteredProfiles.forEach((p) => {
       const fics = p.fics || [];
       const isCurrentActive = p.id === store.activeProfileId;
+      const isOwnedByMe = ownedIds.includes(p.id);
       const previewCovers = fics.slice(0, 4);
 
       const card = document.createElement('div');
@@ -714,9 +887,9 @@ function renderCommunity() {
               <span class="text-xs text-emerald-400">${p.handle}</span>
             </div>
           </div>
-          ${isCurrentActive ? '<span class="text-[10px] bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-full shrink-0">Ativo</span>' : ''}
+          ${isCurrentActive ? '<span class="text-[10px] bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-full shrink-0">Seu Perfil</span>' : ''}
         </div>
-        <p class="text-xs text-zinc-400 line-clamp-2">${p.bio}</p>
+        <p class="text-xs text-zinc-400 line-clamp-2">${p.bio || ''}</p>
         ${
           previewCovers.length
             ? `<div class="flex gap-1.5 overflow-hidden">
@@ -735,7 +908,7 @@ function renderCommunity() {
           <span class="text-[11px] text-zinc-500">${fics.length} fanfic(s)</span>
           <div class="flex items-center gap-1.5">
             ${
-              !p.isSample && !isCurrentActive
+              isOwnedByMe && !isCurrentActive
                 ? `<button data-activate-profile class="text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white px-2.5 py-1 rounded-lg transition">Usar Perfil</button>`
                 : ''
             }
@@ -760,7 +933,7 @@ function renderCommunity() {
       card.querySelector('[data-activate-profile]')?.addEventListener('click', async () => {
         store.activeProfileId = p.id;
         viewingProfileId = null;
-        await persist();
+        await saveLocalCache(store);
         updateVisitorBanner();
         renderAll();
         switchTab('perfil');
@@ -770,7 +943,6 @@ function renderCommunity() {
     });
   }
 
-  // Feed de fanfics & resenhas
   const allFics = [];
   filteredProfiles.forEach((owner) => {
     (owner.fics || []).forEach((fic) => {
@@ -798,6 +970,7 @@ function renderCommunity() {
             <span class="text-zinc-500">registrou</span>
             <span class="font-bold text-white">${fic.title}</span>
             ${fic.rating ? `<span class="text-emerald-400 font-semibold">★ ${fic.rating}</span>` : ''}
+            ${fic.chapter ? `<span class="text-[11px] bg-zinc-800 text-zinc-300 px-2 py-0.5 rounded">Cap. ${fic.chapter}</span>` : ''}
           </div>
           <p class="text-[11px] text-zinc-400">Autor(a): ${fic.author}</p>
           ${fic.review ? `<p class="text-xs text-zinc-300 leading-relaxed pt-1">“${fic.review}”</p>` : ''}
@@ -808,7 +981,7 @@ function renderCommunity() {
             ${
               fic.url
                 ? `<a href="${fic.url}" target="_blank" rel="noopener noreferrer" class="text-xs text-orange-400 hover:underline">
-                    Ler no Wattpad ↗
+                    Ler História ↗
                   </a>`
                 : ''
             }
@@ -945,7 +1118,8 @@ async function generateStoryCard(fic) {
 
   ctx.fillStyle = '#a1a1aa';
   ctx.font = '500 32px sans-serif';
-  ctx.fillText(`por ${fic.author}`, 540, currentY + 12);
+  const chapterTag = fic.chapter ? ` • Cap. ${fic.chapter}` : '';
+  ctx.fillText(`por ${fic.author}${chapterTag}`, 540, currentY + 12);
   currentY += 85;
 
   const ratingNum = Number(fic.rating) || 0;
@@ -1122,6 +1296,14 @@ function buildFicCardElement(fic) {
         <span class="absolute top-2 right-2 text-xs font-bold bg-zinc-950/85 backdrop-blur px-2 py-0.5 rounded text-emerald-400">
           ★ ${fic.rating || '-'}
         </span>
+        ${
+          fic.chapter !== undefined && fic.chapter !== ''
+            ? `<div class="absolute bottom-2 left-2 flex items-center gap-1 bg-zinc-950/90 backdrop-blur px-2 py-0.5 rounded text-[11px] font-semibold text-zinc-200 border border-zinc-800">
+                <span>Cap. ${fic.chapter}</span>
+                ${!visitor ? `<button data-inc-cap="${fic.id}" title="Avançar 1 capítulo" class="text-emerald-400 hover:text-emerald-300 font-bold pl-1">+1</button>` : ''}
+              </div>`
+            : ''
+        }
         <div class="opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition absolute top-2 left-2 flex gap-1">
           <button data-share-id="${fic.id}" title="Gerar Card para Stories" class="bg-emerald-600/95 hover:bg-emerald-500 text-white text-[11px] px-2 py-0.5 rounded font-semibold">Story</button>
           ${
@@ -1155,6 +1337,7 @@ function buildFicCardElement(fic) {
   `;
   card.querySelector('[data-share-id]').addEventListener('click', () => generateStoryCard(fic));
   card.querySelector('[data-comment-fic]').addEventListener('click', () => openCommentsModal(profile, fic));
+  card.querySelector('[data-inc-cap]')?.addEventListener('click', () => incrementChapter(fic.id));
   card.querySelector('[data-edit-id]')?.addEventListener('click', () => openEditFic(fic.id));
   card.querySelector('[data-del-id]')?.addEventListener('click', () => deleteFic(fic.id));
   return card;
@@ -1215,13 +1398,14 @@ function renderDiary() {
           <div class="font-semibold text-sm text-white">
             ${fic.title} <span class="text-zinc-400 font-normal">por ${fic.author}</span>
             <span class="text-emerald-400 text-xs ml-2">★ ${fic.rating || '-'}</span>
+            ${fic.chapter ? `<span class="text-xs text-zinc-400 ml-2">• Cap. ${fic.chapter}</span>` : ''}
           </div>
           <p class="text-sm text-zinc-300 leading-relaxed">${fic.review}</p>
           <div class="pt-1.5 flex items-center gap-3">
             <button data-diary-comment class="text-xs text-zinc-400 hover:text-emerald-400 transition">💬 Notas &amp; Comentários (${(fic.comments || []).length})</button>
             ${
               fic.url
-                ? `<a href="${fic.url}" target="_blank" rel="noopener noreferrer" class="text-xs text-orange-400 hover:underline">Ler no Wattpad ↗</a>`
+                ? `<a href="${fic.url}" target="_blank" rel="noopener noreferrer" class="text-xs text-orange-400 hover:underline">Ler História ↗</a>`
                 : ''
             }
           </div>
@@ -1369,8 +1553,8 @@ document.getElementById('input-import-json').addEventListener('change', (event) 
       const parsed = JSON.parse(e.target.result);
       if (Array.isArray(parsed.profiles) && parsed.profiles.length) {
         store = parsed;
+        store.ownedProfileIds = parsed.profiles.map((p) => p.id);
       } else if (Array.isArray(parsed.fics)) {
-        // Compatibilidade com backups antigos de perfil único
         const importedProfile = {
           ...defaultProfileTemplate,
           id: `profile-${Date.now()}`,
@@ -1380,6 +1564,7 @@ document.getElementById('input-import-json').addEventListener('change', (event) 
         };
         store = {
           activeProfileId: importedProfile.id,
+          ownedProfileIds: [importedProfile.id],
           profiles: [importedProfile]
         };
       } else {
@@ -1388,7 +1573,7 @@ document.getElementById('input-import-json').addEventListener('change', (event) 
       }
 
       viewingProfileId = null;
-      await persist();
+      await persist(getActiveProfile());
       updateVisitorBanner();
       renderAll();
       closeModals();
@@ -1401,7 +1586,9 @@ document.getElementById('input-import-json').addEventListener('change', (event) 
 
 // Inicialização
 (async () => {
-  store = await loadLocalData(store);
+  injectCrossDeviceLinkUI();
+  store = await loadLocalCache(store);
+  await refreshCloudDirectory();
 
   if (!store.profiles.length) {
     openProfileCreationModal(false);
@@ -1409,6 +1596,8 @@ document.getElementById('input-import-json').addEventListener('change', (event) 
     if (!store.activeProfileId) {
       store.activeProfileId = store.profiles[0].id;
     }
+    await syncProfileToCloud(getActiveProfile());
+    await refreshCloudDirectory();
     updateVisitorBanner();
     renderAll();
   }
